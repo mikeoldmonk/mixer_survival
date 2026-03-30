@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Mixer Survival</title>
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #111;
+        font-family: sans-serif;
+        color: white;
+      }
+      canvas {
+        display: block;
+        cursor: crosshair;
+      }
+      .menu {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        background: rgba(10, 10, 20, 0.95);
+        padding: 30px;
+        border: 2px solid #00d4ff;
+        border-radius: 15px;
+        display: none;
+        flex-direction: column;
+        gap: 15px;
+        min-width: 300px;
+        z-index: 100;
+      }
+      .upgrade-btn {
+        padding: 12px;
+        cursor: pointer;
+        background: #222;
+        color: white;
+        border: 1px solid #444;
+        border-radius: 5px;
+        transition: all 0.2s;
+      }
+      .upgrade-btn:hover {
+        background: #333;
+        border-color: #00d4ff;
+      }
+      #timer {
+        position: absolute;
+        top: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        font-size: 24px;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="timer">00:00</div>
+    <div id="level-up-menu" class="menu">
+      <h2>Уровень повышен!</h2>
+      <div
+        id="options-container"
+        style="display: flex; flex-direction: column; gap: 10px"
+      ></div>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+      const canvas = document.getElementById("gameCanvas");
+      const ctx = canvas.getContext("2d");
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+
+      // --- КЛАСС ПРЕДМЕТОВ (МАНА И ЖИЗНИ) ---
+      class Pickup {
+        constructor(x, y, type) {
+          this.x = x;
+          this.y = y;
+          this.type = type; // 'xp' или 'hp'
+          this.radius = type === "xp" ? 4 : 6;
+          this.color = type === "xp" ? "#00d4ff" : "#ff007f";
+          this.collected = false;
+        }
+
+        update(player) {
+          const dist = Math.hypot(player.x - this.x, player.y - this.y);
+          // Эффект магнита: если игрок близко, предмет летит к нему
+          if (dist < 100) {
+            this.x += (player.x - this.x) * 0.1;
+            this.y += (player.y - this.y) * 0.1;
+          }
+          // Проверка подбора
+          if (dist < player.size + this.radius) {
+            this.collected = true;
+            if (this.type === "xp") game.addExperience(1); // 1 кристалл = 1 ед. опыта
+            if (this.type === "hp")
+              game.player.hp = Math.min(game.player.maxHp, game.player.hp + 15);
+          }
+        }
+
+        draw() {
+          ctx.beginPath();
+          ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+          ctx.fillStyle = this.color;
+          ctx.fill();
+          // Добавим небольшое свечение
+          ctx.shadowBlur = 5;
+          ctx.shadowColor = this.color;
+          ctx.shadowBlur = 0;
+        }
+      }
+
+      // --- КЛАССЫ СУЩНОСТЕЙ ---
+      class Bullet {
+        constructor(x, y, vx, vy, damage, type) {
+          this.x = x;
+          this.y = y;
+          this.vx = vx;
+          this.vy = vy;
+          this.damage = damage;
+          this.type = type;
+          this.angle = Math.atan2(vy, vx);
+        }
+        update() {
+          this.x += this.vx;
+          this.y += this.vy;
+        }
+        draw() {
+          ctx.save();
+          ctx.translate(this.x, this.y);
+          ctx.rotate(this.angle);
+          if (this.type === "railgun") {
+            ctx.fillStyle = "#00ffff";
+            ctx.fillRect(-12, -2, 24, 4);
+          } else if (this.type === "rocket") {
+            ctx.fillStyle = "#ff4400";
+            ctx.beginPath();
+            ctx.arc(-8, 0, 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = "#999";
+            ctx.beginPath();
+            ctx.moveTo(10, 0);
+            ctx.lineTo(-6, -6);
+            ctx.lineTo(-6, 6);
+            ctx.fill();
+          } else {
+            ctx.fillStyle = "yellow";
+            ctx.beginPath();
+            ctx.arc(0, 0, 4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+
+      class Enemy {
+        constructor(x, y, type) {
+          const s = {
+            small: { r: 10, hp: 10, sp: 2, c: "#ff6666" },
+            medium: { r: 18, hp: 40, sp: 1.3, c: "#ff3333" },
+            large: { r: 30, hp: 120, sp: 0.8, c: "#aa0000" },
+            boss: { r: 60, hp: 3000, sp: 0.5, c: "#ff00ff" },
+          }[type];
+          this.x = x;
+          this.y = y;
+          this.radius = s.r;
+          this.color = s.c;
+          this.hp = s.hp;
+          this.speed = s.sp;
+          this.type = type;
+        }
+        update(player) {
+          const d = Math.hypot(player.x - this.x, player.y - this.y);
+          this.x += ((player.x - this.x) / d) * this.speed;
+          this.y += ((player.y - this.y) / d) * this.speed;
+        }
+        draw() {
+          ctx.beginPath();
+          ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+          ctx.fillStyle = this.color;
+          ctx.fill();
+        }
+      }
+
+      // --- КЛАССЫ ОРУЖИЯ (как в прошлой версии) ---
+      class Weapon {
+        constructor(name, damage, fireRate, bulletSpeed, type) {
+          this.name = name;
+          this.level = 1;
+          this.baseDamage = damage;
+          this.baseFireRate = fireRate;
+          this.bulletSpeed = bulletSpeed;
+          this.type = type;
+          this.lastShot = 0;
+        }
+        get damage() {
+          return (
+            this.baseDamage *
+            (1 + (this.level - 1) * 0.4) *
+            game.playerModifiers.damage
+          );
+        }
+        get fireRate() {
+          return this.baseFireRate * game.playerModifiers.fireRate;
+        }
+        shoot(player, target) {
+          const now = Date.now();
+          if (now - this.lastShot < this.fireRate) return null;
+          this.lastShot = now;
+          const angle = Math.atan2(target.y - player.y, target.x - player.x);
+          return this.createBullets(player, angle);
+        }
+        createBullets(player, angle) {
+          return [
+            new Bullet(
+              player.x,
+              player.y,
+              Math.cos(angle) * this.bulletSpeed,
+              Math.sin(angle) * this.bulletSpeed,
+              this.damage,
+              this.type,
+            ),
+          ];
+        }
+      }
+
+      class Pistol extends Weapon {
+        constructor() {
+          super("Пистолет", 10, 800, 7, "default");
+        }
+      }
+      class MachineGun extends Weapon {
+        constructor() {
+          super("Пулемет", 6, 180, 10, "default");
+        }
+      }
+      class Shotgun extends Weapon {
+        constructor() {
+          super("Дробовик", 8, 1200, 7, "shotgun");
+        }
+        createBullets(player, angle) {
+          return [-0.2, 0, 0.2].map(
+            (off) =>
+              new Bullet(
+                player.x,
+                player.y,
+                Math.cos(angle + off) * this.bulletSpeed,
+                Math.sin(angle + off) * this.bulletSpeed,
+                this.damage,
+                "shotgun",
+              ),
+          );
+        }
+      }
+      class Railgun extends Weapon {
+        constructor() {
+          super("Рейлган", 80, 2500, 18, "railgun");
+        }
+      }
+      class Rocket extends Weapon {
+        constructor() {
+          super("Ракетница", 50, 2000, 5, "rocket");
+        }
+      }
+
+      // --- ИГРОВОЙ ДВИЖОК ---
+      const game = {
+        player: {
+          x: canvas.width / 2,
+          y: canvas.height / 2,
+          size: 10,
+          hp: 100,
+          maxHp: 100,
+          xp: 0,
+          xpNext: 25,
+          lvl: 1,
+          speed: 3.5,
+        },
+        playerModifiers: { damage: 1, fireRate: 1, moveSpeed: 1 },
+        weapons: [new Pistol()],
+        enemies: [],
+        bullets: [],
+        pickups: [],
+        time: 0,
+        isPaused: false,
+        target: { x: canvas.width / 2, y: canvas.height / 2 },
+
+        init() {
+          window.addEventListener("mousedown", (e) => {
+            this.target.x = e.clientX;
+            this.target.y = e.clientY;
+          });
+          this.loop();
+        },
+
+        addExperience(amount) {
+          this.player.xp += amount;
+          if (this.player.xp >= this.player.xpNext) {
+            this.levelUp();
+          }
+        },
+
+        levelUp() {
+          this.player.lvl++;
+          this.player.xp = 0;
+          // Баланс: следующий уровень требует на 40% больше опыта
+          this.player.xpNext = Math.floor(this.player.xpNext * 1.4);
+          this.isPaused = true;
+          const menu = document.getElementById("level-up-menu");
+          const container = document.getElementById("options-container");
+          menu.style.display = "flex";
+          container.innerHTML = "";
+
+          const pool = [
+            { n: "Урон +20%", f: () => (this.playerModifiers.damage += 0.2) },
+            {
+              n: "Скорострельность +15%",
+              f: () => (this.playerModifiers.fireRate *= 0.85),
+            },
+            {
+              n: "Скорость бега +10%",
+              f: () => (this.playerModifiers.moveSpeed += 0.1),
+            },
+            {
+              n: "Лечение + Макс HP",
+              f: () => {
+                this.player.maxHp += 20;
+                this.player.hp = this.player.maxHp;
+              },
+            },
+          ];
+
+          [
+            new MachineGun(),
+            new Shotgun(),
+            new Railgun(),
+            new Rocket(),
+          ].forEach((w) => {
+            const owned = this.weapons.find((p) => p.name === w.name);
+            if (!owned)
+              pool.push({
+                n: `НОВОЕ: ${w.name}`,
+                f: () => this.weapons.push(w),
+              });
+            else if (owned.level < 4)
+              pool.push({
+                n: `АПГРЕЙД: ${w.name} (Ур.${owned.level + 1})`,
+                f: () => owned.level++,
+              });
+          });
+
+          pool
+            .sort(() => Math.random() - 0.5)
+            .slice(0, 3)
+            .forEach((opt) => {
+              const b = document.createElement("button");
+              b.className = "upgrade-btn";
+              b.innerText = opt.n;
+              b.onclick = () => {
+                opt.f();
+                this.isPaused = false;
+                menu.style.display = "none";
+              };
+              container.appendChild(b);
+            });
+        },
+
+        spawnEnemy() {
+          if (this.isPaused) return;
+          let type = "small";
+          if (this.time > 180) type = "boss";
+          else if (this.time > 90 && Math.random() > 0.7) type = "large";
+          else if (this.time > 30 && Math.random() > 0.8) type = "medium";
+          if (type === "boss" && this.enemies.some((e) => e.type === "boss"))
+            return;
+
+          const angle = Math.random() * Math.PI * 2;
+          const x = this.player.x + Math.cos(angle) * canvas.width;
+          const y = this.player.y + Math.sin(angle) * canvas.height;
+          this.enemies.push(new Enemy(x, y, type));
+        },
+
+        update() {
+          if (this.isPaused) return;
+          this.time += 1 / 60;
+          document.getElementById("timer").innerText = new Date(
+            this.time * 1000,
+          )
+            .toISOString()
+            .substr(14, 5);
+
+          // Движение игрока
+          const d = Math.hypot(
+            this.target.x - this.player.x,
+            this.target.y - this.player.y,
+          );
+          if (d > 5) {
+            this.player.x +=
+              ((this.target.x - this.player.x) / d) *
+              this.player.speed *
+              this.playerModifiers.moveSpeed;
+            this.player.y +=
+              ((this.target.y - this.player.y) / d) *
+              this.player.speed *
+              this.playerModifiers.moveSpeed;
+          }
+
+          // Стрельба
+          if (this.enemies.length > 0) {
+            let nearest = this.enemies[0];
+            let minDist = Infinity;
+            this.enemies.forEach((en) => {
+              const dist = Math.hypot(
+                en.x - this.player.x,
+                en.y - this.player.y,
+              );
+              if (dist < minDist) {
+                minDist = dist;
+                nearest = en;
+              }
+            });
+            this.weapons.forEach((w) => {
+              const b = w.shoot(this.player, nearest);
+              if (b) this.bullets.push(...b);
+            });
+          }
+
+          // Предметы (Loot)
+          this.pickups.forEach((p, i) => {
+            p.update(this.player);
+            if (p.collected) this.pickups.splice(i, 1);
+          });
+
+          // Враги и Пули
+          if (Math.random() < 0.03) this.spawnEnemy();
+          this.bullets.forEach((b, bi) => {
+            b.update();
+            if (b.x < -100 || b.x > canvas.width + 100)
+              this.bullets.splice(bi, 1);
+          });
+
+          this.enemies.forEach((en, ei) => {
+            en.update(this.player);
+            // Урон игроку
+            if (
+              Math.hypot(this.player.x - en.x, this.player.y - en.y) <
+              en.radius + 10
+            ) {
+              this.player.hp -= 0.3;
+              if (this.player.hp <= 0) location.reload();
+            }
+            // Попадание пули
+            this.bullets.forEach((bu, bi) => {
+              if (Math.hypot(bu.x - en.x, bu.y - en.y) < en.radius) {
+                en.hp -= bu.damage;
+                if (bu.type !== "railgun") this.bullets.splice(bi, 1);
+                if (en.hp <= 0) {
+                  // Шанс выпадения маны (80%) или жизни (10%)
+                  const rand = Math.random();
+                  if (rand < 0.8)
+                    this.pickups.push(new Pickup(en.x, en.y, "xp"));
+                  else if (rand < 0.9)
+                    this.pickups.push(new Pickup(en.x, en.y, "hp"));
+
+                  this.enemies.splice(ei, 1);
+                }
+              }
+            });
+          });
+        },
+
+        draw() {
+          ctx.fillStyle = "#111";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          this.pickups.forEach((p) => p.draw());
+          this.enemies.forEach((e) => e.draw());
+          this.bullets.forEach((b) => b.draw());
+
+          // Игрок
+          ctx.fillStyle = "#00d4ff";
+          ctx.fillRect(this.player.x - 10, this.player.y - 10, 20, 20);
+
+          // GUI (Мана и HP)
+          const xpW = (this.player.xp / this.player.xpNext) * canvas.width;
+          ctx.fillStyle = "#333";
+          ctx.fillRect(0, 0, canvas.width, 8);
+          ctx.fillStyle = "#00d4ff";
+          ctx.fillRect(0, 0, xpW, 8);
+          ctx.fillStyle = "white";
+          ctx.font = "bold 16px Arial";
+          ctx.fillText(
+            `HP: ${Math.ceil(this.player.hp)} / ${this.player.maxHp}`,
+            20,
+            35,
+          );
+          ctx.fillText(`УРОВЕНЬ: ${this.player.lvl}`, 20, 55);
+        },
+
+        loop() {
+          this.update();
+          this.draw();
+          requestAnimationFrame(() => this.loop());
+        },
+      };
+
+      game.init();
+    </script>
+  </body>
+</html>
